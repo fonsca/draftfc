@@ -1,5 +1,6 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from "react";
 import "./styles.css";
+import { ClubOption, ClubSearchSelect } from "./components/ClubSearchSelect";
 
 type SectorType = "GK" | "DEF" | "MID" | "ATT";
 
@@ -188,6 +189,8 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+
+  const snakeRibbonRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = (type: "success" | "error", text: string) => {
     setBanner({ type, text });
@@ -617,6 +620,33 @@ const handleDeleteRoom = async (codeToDelete: string) => {
     }
   };
 
+  const availableClubs = useMemo<ClubOption[]>(() => {
+    const map = new Map<number, ClubOption>();
+
+    const register = (p: RoomPlayer) => {
+      if (!p.club_id || p.club_id <= 0 || p.club_id === 111592) return;
+      if (!p.club_name || p.club_name.toLowerCase() === "free agent") return;
+      if (!map.has(p.club_id)) {
+        map.set(p.club_id, {
+          club_id: p.club_id,
+          club_name: p.club_name,
+          league_name: p.league_name || "Liga desconhecida",
+        });
+      }
+    };
+
+    for (const p of playersPool) register(p);
+    if (roomState) {
+      for (const pt of roomState.participants) {
+        for (const p of pt.roster) register(p);
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) =>
+      a.club_name.localeCompare(b.club_name, "pt-BR")
+    );
+  }, [playersPool, roomState?.participants]);
+
   const handleRandomizeOrder = async () => {
     if (!roomState || !commToken) return;
     try {
@@ -746,6 +776,63 @@ const handleDeleteRoom = async (codeToDelete: string) => {
   const isStrictlyMyTurn = Boolean(
     roomState && roomState.status === "active" && roomState.current_seat === mySeat
   );
+
+  const fullSnakeOrder = useMemo(() => {
+    if (!roomState) return [];
+    if (roomState.snake_order_preview.length >= roomState.total_picks) {
+      return roomState.snake_order_preview;
+    }
+    const order: number[] = [];
+    for (let rnd = 1; rnd <= roomState.rounds; rnd++) {
+      if (rnd % 2 === 1) {
+        for (let s = 1; s <= roomState.num_teams; s++) order.push(s);
+      } else {
+        for (let s = roomState.num_teams; s >= 1; s--) order.push(s);
+      }
+    }
+    return order;
+  }, [roomState]);
+
+  const picksByOverall = useMemo(() => {
+    const map = new Map<number, DraftPickRecord>();
+    if (!roomState) return map;
+    for (const p of roomState.picks_history) {
+      map.set(p.overall_pick, p);
+    }
+    return map;
+  }, [roomState?.picks_history]);
+
+  const participantsBySeat = useMemo(() => {
+    const map = new Map<number, ParticipantState>();
+    if (!roomState) return map;
+    for (const pt of roomState.participants) {
+      map.set(pt.seat_number, pt);
+    }
+    return map;
+  }, [roomState?.participants]);
+
+  // Efeito esteira: mantém [Escolha Anterior] -> [Escolha Atual] -> [Próximas...] em foco
+  useEffect(() => {
+    const container = snakeRibbonRef.current;
+    if (!container || !roomState) return;
+
+    const anchorIdx = Math.max(
+      0,
+      Math.min(roomState.current_pick_index - 1, Math.max(0, roomState.total_picks - 1))
+    );
+
+    const anchorEl = container.querySelector<HTMLElement>(`[data-pick-index="${anchorIdx}"]`);
+    if (!anchorEl) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const targetLeft = Math.max(
+      0,
+      container.scrollLeft + (anchorRect.left - containerRect.left) - 12
+    );
+
+    container.scrollTo({ left: targetLeft, behavior: "smooth" });
+  }, [roomState?.current_pick_index, roomState?.status, roomState?.room_code]);
 
   const canCommissionerForcePick = Boolean(
     roomState &&
@@ -1189,14 +1276,14 @@ const handleDeleteRoom = async (codeToDelete: string) => {
                   <label>
                     #{pt.seat_number} {pt.display_name} ({pt.roster.length} atletas)
                   </label>
-                  <input
-                    className="input-field"
-                    type="number"
-                    value={seatClubMap[pt.seat_number] || 305}
-                    onChange={(e) =>
+                  <ClubSearchSelect
+                    clubs={availableClubs}
+                    value={seatClubMap[pt.seat_number] ?? ""}
+                    usedClubIds={new Set(Object.values(seatClubMap).map(Number).filter((n) => n > 0))}
+                    onChange={(clubId) =>
                       setSeatClubMap((prev) => ({
                         ...prev,
-                        [pt.seat_number]: Number(e.target.value),
+                        [pt.seat_number]: clubId,
                       }))
                     }
                   />
@@ -1321,33 +1408,76 @@ const handleDeleteRoom = async (codeToDelete: string) => {
             </div>
           </div>
 
-          {/* FITA SNAKE DRAFT */}
-          <div className="snake-ribbon">
-            {roomState.snake_order_preview.slice(0, roomState.num_teams * 2).map((seatNum, idx) => {
+          {/* FITA SNAKE DRAFT — EFEITO ESTEIRA */}
+          <div
+            ref={snakeRibbonRef}
+            className="snake-ribbon"
+            onWheel={(e) => {
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                e.currentTarget.scrollLeft += e.deltaY;
+              }
+            }}
+          >
+            {fullSnakeOrder.map((seatNum, idx) => {
               const pickNumber = idx + 1;
-              const donePick = roomState.picks_history.find((p) => p.overall_pick === pickNumber);
-              const isCurrent = roomState.current_pick_index === idx && roomState.status === "active";
-              const part = roomState.participants.find((p) => p.seat_number === seatNum);
+              const donePick = picksByOverall.get(pickNumber);
+              const isPrevious = idx === roomState.current_pick_index - 1 && Boolean(donePick);
+              const isCurrent =
+                idx === roomState.current_pick_index && roomState.status !== "completed";
+              const isNextUp =
+                idx === roomState.current_pick_index + 1 && roomState.status !== "completed";
+              const part = participantsBySeat.get(seatNum);
               const rnd = Math.floor(idx / roomState.num_teams) + 1;
-              const inRnd = (idx % roomState.num_teams) + 1;
+              const inRnd = String((idx % roomState.num_teams) + 1).padStart(2, "0");
+
+              const statusTag = isCurrent
+                ? roomState.status === "paused"
+                  ? "PAUSADO"
+                  : roomState.status === "active"
+                  ? "NA VEZ"
+                  : "1ª PICK"
+                : isPrevious
+                ? "ANTERIOR"
+                : isNextUp
+                ? "PRÓXIMA"
+                : donePick
+                ? "FEITA"
+                : "";
 
               return (
                 <div
                   key={pickNumber}
-                  className={`snake-chip ${isCurrent ? "active" : ""} ${donePick ? "done" : ""}`}
+                  data-pick-index={idx}
+                  className={[
+                    "snake-chip",
+                    isCurrent ? "active" : "",
+                    isPrevious ? "previous" : "",
+                    isNextUp ? "next-up" : "",
+                    donePick && !isPrevious ? "done" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
                 >
                   <div className="snake-chip-top">
                     <span>
-                      R{rnd}.{String(inRnd).padStart(2, "0")} (#{pickNumber})
+                      R{rnd}.{inRnd} (#{pickNumber})
                     </span>
-                    <span>Assento {seatNum}</span>
+                    {statusTag ? (
+                      <span className="snake-status-pill">{statusTag}</span>
+                    ) : (
+                      <span>Assento {seatNum}</span>
+                    )}
                   </div>
                   <div className="snake-chip-team">{part?.display_name || `Time ${seatNum}`}</div>
                   <div className="snake-chip-player">
                     {donePick
-                      ? `${donePick.player.short_name} (${donePick.player.primary_position})`
+                      ? `${donePick.player.short_name} (${donePick.player.overall})`
                       : isCurrent
-                      ? "⏱ Escolhendo..."
+                      ? roomState.status === "active"
+                        ? "⏱ Escolhendo..."
+                        : roomState.status === "paused"
+                        ? "⏸ Relógio pausado"
+                        : "Aguardando início"
                       : "Aguardando"}
                   </div>
                 </div>
