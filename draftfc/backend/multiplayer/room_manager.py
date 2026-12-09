@@ -389,6 +389,7 @@ class DraftRoom:
                         "next_round": next_slot[1] if next_slot else None,
                         "next_seat": next_slot[3] if next_slot else None,
                         "status": self.status,
+                        "state": self.public_state().model_dump(),
                     }
                 )
 
@@ -526,8 +527,8 @@ class DraftRoom:
                 "next_round": next_slot[1] if next_slot else None,
                 "next_seat": next_slot[3] if next_slot else None,
                 "status": self.status,
-                "state": self.public_state().model_dump(),
                 "request_id": request_id,
+                "state": self.public_state().model_dump(),
             }
 
         await self.broadcast(event_payload)
@@ -884,15 +885,19 @@ class MultiplayerRoomManager:
 
         if not force:
             is_comm = bool(commissioner_token and room._is_commissioner(commissioner_token))
-            pwd_ok = bool(password and room.verify_password(password))
+            has_room_pwd = bool(room.config.password)
+            if has_room_pwd:
+                pwd_ok = bool(password is not None and password != "" and room.verify_password(password))
+            else:
+                # Sala sem senha: só bloqueia se enviarem um commissioner_token explicitamente inválido
+                pwd_ok = not bool(commissioner_token)
+
             if not is_comm and not pwd_ok:
                 raise PermissionError("Permissão negada para excluir a sala.")
 
-        # Cancela tarefa de relógio em background se estiver ativa
         if room.clock_task and not room.clock_task.done():
             room.clock_task.cancel()
 
-        # Notifica clientes conectados antes de fechar
         await room.broadcast({"event": "room_deleted", "room_code": room.room_code})
         for ws in list(room.connections.keys()):
             try:

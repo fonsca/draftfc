@@ -115,6 +115,30 @@ function formatEuro(val: number): string {
   return `€${val}`;
 }
 
+const COMM_TOKENS_KEY = "dfc_comm_tokens_by_room";
+
+function saveRoomCommToken(code: string, token: string) {
+  if (!code || !token) return;
+  try {
+    const raw = localStorage.getItem(COMM_TOKENS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    map[code.toUpperCase()] = token;
+    localStorage.setItem(COMM_TOKENS_KEY, JSON.stringify(map));
+  } catch {
+    // ignora erros de storage
+  }
+}
+
+function getRoomCommToken(code: string): string {
+  try {
+    const raw = localStorage.getItem(COMM_TOKENS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    return map[code.toUpperCase()] || "";
+  } catch {
+    return "";
+  }
+}
+
 export function App() {
   const [roomCode, setRoomCode] = useState<string>(() => sessionStorage.getItem("dfc_room_code") || "");
   const [seatToken, setSeatToken] = useState<string>(() => sessionStorage.getItem("dfc_seat_token") || "");
@@ -169,19 +193,18 @@ export function App() {
     setBanner({ type, text });
   };
 
-  const saveSession = (code: string, token: string, seat: number, cToken = "") => {
+const saveSession = (code: string, token: string, seat: number, cToken = "") => {
     sessionStorage.setItem("dfc_room_code", code);
     sessionStorage.setItem("dfc_seat_token", token);
     sessionStorage.setItem("dfc_my_seat", String(seat));
     if (cToken) {
       sessionStorage.setItem("dfc_comm_token", cToken);
-    } else {
-      sessionStorage.removeItem("dfc_comm_token");
+      saveRoomCommToken(code, cToken); // <-- ADICIONE ESTA LINHA
     }
     setRoomCode(code);
     setSeatToken(token);
     setMySeat(seat);
-    setCommToken(cToken);
+    if (cToken) setCommToken(cToken);
     setInspectedSeat(seat || 1);
   };
 
@@ -279,16 +302,65 @@ export function App() {
             showToast("success", `${msg.display_name} conectou no Assento #${msg.seat_number}!`);
           } else if (msg.event === "clock_tick") {
             setRoomState((prev) =>
-              prev ? { ...prev, remaining_seconds: msg.remaining_seconds } : prev
+              prev
+                ? {
+                    ...prev,
+                    remaining_seconds: msg.remaining_seconds,
+                    current_seat: msg.active_seat ?? prev.current_seat,
+                    current_round: msg.round_number ?? prev.current_round,
+                  }
+                : prev
             );
           } else if (msg.event === "player_drafted") {
             const p = msg.pick;
-            if (msg.state) setRoomState(msg.state);
-            const via = p.source === "commissioner" ? " (via Comissário)" : "";
-            showToast(
-              "success",
-              `Pick #${p.overall_pick}: ${p.participant_name} escolheu ${p.player.short_name} (${p.player.primary_position} • ${p.player.overall} OVR)${via}!`
-            );
+            if (msg.state) {
+              setRoomState(msg.state);
+            } else if (p) {
+              // Fallback incremental caso algum evento venha sem snapshot completo
+              setRoomState((prev) => {
+                if (!prev) return prev;
+                const alreadyInHistory = prev.picks_history.some(
+                  (h) => h.overall_pick === p.overall_pick
+                );
+                const nextHistory = alreadyInHistory
+                  ? prev.picks_history
+                  : [...prev.picks_history, p];
+                const nextDrafted = prev.drafted_player_ids.includes(p.player.player_id)
+                  ? prev.drafted_player_ids
+                  : [...prev.drafted_player_ids, p.player.player_id];
+
+                return {
+                  ...prev,
+                  status: msg.status ?? prev.status,
+                  remaining_seconds: msg.remaining_seconds ?? prev.pick_clock_seconds,
+                  current_pick_index: nextHistory.length,
+                  current_round: msg.next_round ?? prev.current_round,
+                  current_seat: msg.next_seat !== undefined ? msg.next_seat : prev.current_seat,
+                  picks_history: nextHistory,
+                  drafted_player_ids: nextDrafted,
+                  available_players_count: Math.max(0, prev.available_players_count - 1),
+                  participants: prev.participants.map((pt) =>
+                    pt.seat_number === p.seat_number
+                      ? {
+                          ...pt,
+                          roster: pt.roster.some((r) => r.player_id === p.player.player_id)
+                            ? pt.roster
+                            : [...pt.roster, p.player],
+                          queue: pt.queue.filter((id) => id !== p.player.player_id),
+                        }
+                      : { ...pt, queue: pt.queue.filter((id) => id !== p.player.player_id) }
+                  ),
+                };
+              });
+              socket.send(JSON.stringify({ action: "sync_state" }));
+            }
+
+            if (p) {
+              showToast(
+                "success",
+                `Pick #${p.overall_pick}: ${p.participant_name} escolheu ${p.player.short_name} (${p.player.overall} OVR)!`
+              );
+            }
           } else if (msg.event === "pick_undone" && msg.state) {
             setRoomState(msg.state);
             const u = msg.undone_pick;
@@ -416,17 +488,46 @@ export function App() {
     }
   };
 
-  const handleDeleteRoom = async (codeToDelete: string) => {
-    if (!window.confirm(`Deseja realmente excluir a sala ${codeToDelete}?`)) return;
+const handleDeleteRoom = async (codeToDelete: string) => {
+    const code = codeToDelete.toUpperCase();
+    if (!window.confirm(`Deseja realmente excluir a sala ${code}?`)) return;
+
     try {
-      const resp = await fetch(`/api/multiplayer/rooms/${codeToDelete}`, { method: "DELETE" });
+      const savedCommToken =
+        (roomCode.toUpperCase() === code ? commToken : "") || getRoomCommToken(code);
+
+      const params = new URLSearchParams();
+      if (savedCommToken) {
+        params.set("commissioner_token", savedCommToken);
+      }
+
+      const qs = params.toString();
+      let resp = await fetch(`/api/multiplayer/rooms/${code}${qs ? `?${qs}` : ""}`, {
+        method: "DELETE",
+      });
+
+      // Se a sala exigir senha (ex.: excluindo de outra aba/navegador sem o token de Comissário)
+      if (resp.status === 403) {
+        const enteredPwd = window.prompt(
+          `Esta sala é protegida. Digite a senha da sala ${code} para excluí-la:`
+        );
+        if (enteredPwd === null) return;
+        resp = await fetch(
+          `/api/multiplayer/rooms/${code}?password=${encodeURIComponent(enteredPwd)}`,
+          { method: "DELETE" }
+        );
+      }
+
       if (resp.ok) {
-        if (roomCode === codeToDelete) {
+        if (roomCode.toUpperCase() === code) {
           leaveRoom();
         } else {
           fetchActiveRooms();
         }
-        showToast("success", `Sala ${codeToDelete} excluída.`);
+        showToast("success", `Sala ${code} excluída.`);
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        showToast("error", err.detail || `Permissão negada (${resp.status}) ao excluir a sala.`);
       }
     } catch {
       showToast("error", "Erro ao excluir a sala.");
